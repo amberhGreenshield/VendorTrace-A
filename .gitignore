@@ -5,8 +5,12 @@ node_modules
 **/.env
 **/.env.*
 !**/.env.example
-
-# Private staff notification rosters must never be committed, even as comments.
-**/notification-recipients.local.jsonc
-**/notification-recipients.*.local.jsonc
-**/dist
+# Never commit local config, rosters or credentials
+*.local
+*.local.*
+notification-recipients*
+*.pem
+*.pfx
+*.key
+*.publishsettings
+dist

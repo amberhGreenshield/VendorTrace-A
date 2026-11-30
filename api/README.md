@@ -33,6 +33,59 @@ tampered client request can't create a bogus case.
   creates the (mocked) SharePoint folder, and saves the case
 - `POST /api/cases/:id/stages/:stageKey/start`
 - `POST /api/cases/:id/stages/:stageKey/complete` — body: `{ "completedBy": "Name" }`
+- `PUT /api/cases/:id/hierarchy` — **case admins only**. Body:
+  `{ "actingAdminEmail": "...", "stages": [{ "stageKey"?, "team", "label"?, "seqOrder" }] }`
+  — the full list of not-yet-started stages as the admin wants them. See
+  "Admin hierarchy editing" below.
+
+## Admin hierarchy editing
+
+Every new case now opens in an **Admin Review** stage (`admin-review`,
+step 0) instead of going straight to PVM / BA / Risk. Case admins see it in
+the **Admin Inbox**, can rearrange the hierarchy with drag and drop, then
+release it (completing `admin-review`), which activates step 1 of the edited
+hierarchy.
+
+- **Who is a case admin:** `User.role = "admin"`. Seeded for Amber Hashwani
+  only (`CASE_ADMINS` in `prisma/seed.ts`). This is separate from
+  `TeamMember.isAdmin`, which only controls adding people to teams.
+- **What can be edited:** anything where work hasn't started. In-progress
+  and completed stages, and the Admin Review stage itself, are locked. A
+  team that has been handed the case but hasn't clicked Start yet can still
+  be moved to a later step (the case leaves their inbox) or removed.
+  Always-required stages can be moved but not removed. Any assessor team can
+  be added, including a second pass by the same team.
+- **Adding a team after release:** drop it into the step marked IN REVIEW
+  and it lands in that team's inbox (and they're emailed) as soon as you
+  save. Drop it on a later step and it arrives when the case gets there.
+  Nothing can be dropped into the Admin Review step, so nothing bypasses
+  the inbox. Removing the last unfinished team in the current step moves
+  the case on to the next step immediately.
+- **Concurrent changes:** the editor sends the case's `updatedAt` it was
+  built from (`expectedUpdatedAt`). If a team started or finished a review
+  in the meantime, the save is refused with `409 STALE_CASE` and the editor
+  offers "Load latest", so an edit is never applied to a hierarchy the
+  admin hasn't seen.
+- **Assessment status** (PIA / DIA / UpGuard) now tracks the owner team's
+  stages on every start, complete and hierarchy edit: in progress while the
+  owner team has the case, completed when every owner stage is done, and
+  reopened if a further pass by that team is added.
+- **Assessments follow their teams:** adding Privacy makes the PIA required.
+  Adding Data or AI makes the Data & AI Impact Assessment (DIA) required.
+  Removing the last owning team un-requires it. When Graph is configured,
+  the template is copied into the case's SharePoint folder and linked on the
+  case. `CaseAssessment.requiredByAdmin` is set when an edit is what made
+  an assessment required. In that case only, the business owner sees a
+  one-line "please complete a PIA/DIA" notice with the link, until it's
+  done. Assessments the rules engine required at intake don't show it.
+- **Visibility:** `Case.hierarchyEditedAt/By` is stamped on every edit, and
+  all case pages show the current hierarchy at the top with a "Customized by"
+  tag.
+- **Deploy:** run `npx prisma migrate deploy` (adds the two columns and the
+  `Admin` team) and then `npm run prisma:seed` (grants Amber the role).
+  Cases created before this change have no `admin-review` stage. They
+  never appear in the inbox, but Amber can still edit their upcoming
+  stages from the "All Open Cases" tab.
 
 ## Running it
 
@@ -61,6 +114,63 @@ run locally or in a Codespace today. You only need a real Azure App Service
    these endpoints via `fetch` instead of reading/writing `localStorage` —
    everything else in the UI (`TeamDashboard`, `CaseDetails`, etc.) doesn't
    need to change since it already just receives `Case` objects as props.
+
+## Team dashboard tabs
+
+Each review team's dashboard sorts every case into exactly one tab, worked
+out fresh from the live hierarchy (`casesForTeam` in `src/lib/viewAdapters.ts`):
+
+| Tab | When |
+|---|---|
+| New Cases | it's this team's turn and they haven't started |
+| In Progress | this team has started |
+| Upcoming | this team is later in the hierarchy |
+| Completed | this team's part is done |
+| Other Open Cases | open case this team isn't part of, view only |
+
+Cases still in the Admin Inbox aren't shown to any team. Because the tab is
+recomputed rather than stored, a case an admin adds a team to moves out of
+that team's "Other Open Cases" on its own. The app refreshes cases every
+60 seconds and whenever the window regains focus.
+
+## Business-owner assessments (PIA / DIA / UpGuard)
+
+- **Mark complete:** on their case page the business owner clicks
+  **Mark complete** on an assessment once they've finished it
+  (`POST /api/cases/:id/assessments/:key/complete`, with `reopen` to undo).
+  Allowed for the case's business owner (matched by the email captured at
+  intake, or by name on older cases) and for case admins.
+- **What happens:** it moves to "Completed Forms / Assessments" for every
+  team on the case, reminders stop, and the owning team(s) are emailed:
+  Privacy for the PIA, Data and/or AI for the DIA, and Security Governance
+  for UpGuard. Only owner teams that are part of the case's hierarchy are
+  emailed, falling back to all owners if none are. An assessment also counts
+  as done once its owning team has finished its review, so the BO is never
+  chased for something already signed off.
+- **Reminders:** 7 days after an assessment is assigned (at intake, or when
+  an admin's edit makes it required), the BO gets one email listing
+  everything outstanding on that case, then another every 7 days until it's
+  marked complete. The job runs inside the API (shortly after start, then
+  hourly) and is safe to run repeatedly or on several instances.
+  - `REMINDER_FIRST_AFTER_DAYS` (default 7), `REMINDER_REPEAT_EVERY_DAYS`
+    (default 7; set to 1 for daily follow-ups), and `REMINDERS_ENABLED=false`
+    to turn it off.
+  - If the App Service isn't set to **Always On**, it sleeps when idle and
+    reminders wait until it wakes. Turn on Always On, or call
+    `POST /api/jobs/assessment-reminders` with header `x-job-secret:
+    $JOB_SECRET` from a scheduler.
+  - `APP_URL` (optional) adds a link to the site in the emails.
+- **Emails are still mocked:** `notificationService.sendEmail` only logs.
+  Nothing is delivered until it's connected to Graph `sendMail`, Azure
+  Communication Services or SendGrid (see that file).
+
+## Database migrations
+
+Pending migrations are applied automatically when the API starts
+(`src/jobs/migrateOnStart.ts` runs `prisma migrate deploy`), so merging a
+pull request with a migration is all it takes. If it fails, the error is in
+the App Service log stream and the API still starts. Set
+`MIGRATE_ON_START=false` to manage migrations by hand.
 
 ## SharePoint integration (real, with mock fallback)
 

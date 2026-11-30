@@ -24,3 +24,23 @@ export async function completeCaseStage(caseId: string, stageKey: string, comple
   const updated = await api.completeStage(caseId, stageKey, completedBy);
   return api.mapApiCaseToCase(updated);
 }
+
+export async function saveCaseHierarchy(
+  caseId: string,
+  actingAdminEmail: string,
+  stages: api.HierarchyEditStage[],
+  expectedUpdatedAt?: string
+): Promise<Case> {
+  const updated = await api.saveHierarchy(caseId, actingAdminEmail, stages, expectedUpdatedAt);
+  return api.mapApiCaseToCase(updated);
+}
+
+export async function updateCaseAssessment(
+  caseId: string,
+  key: string,
+  action: "complete" | "reopen",
+  acting: { email: string; name: string }
+): Promise<Case> {
+  const updated = await api.updateAssessment(caseId, key, action, acting);
+  return api.mapApiCaseToCase(updated);
+}

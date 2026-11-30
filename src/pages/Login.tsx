@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMsal } from "@azure/msal-react";
 import { InteractionRequiredAuthError } from "@azure/msal-browser";
 import { getProfileForAccount, setAuthUser, UserProfile, UserRole } from "@/lib/auth";
@@ -12,17 +12,19 @@ interface Props {
 
 type Phase = "checkingSso" | "needsInteractiveSignIn" | "signingIn" | "chooseRole" | "demo";
 
-// ─── DEMO SIGN-IN (no SSO required) ─────────────────────────────────────────
-// Real SSO needs an Entra ID app registration (see msalConfig.ts) — until
-// that's wired up, this lets anyone jump straight into the app as a
-// Business Owner or as a specific review team, so cases can be created and
-// walked through the whole hierarchy for demos/testing.
+// ─── DEMO SIGN-IN (for demos while Microsoft sign-in awaits approval) ──────
+// Lets someone jump in as a Business Owner, a review team, or the case admin
+// without a Microsoft account. It only appears when running `npm run dev`
+// locally, or when VITE_ENABLE_DEMO_LOGIN is "true" at build time (the
+// GitHub variable of the same name controls the deployed site).
 //
-// This is intentionally NOT gated behind an env flag right now so it's easy
-// to demo from any deployed environment. Once real SSO is live, either
-// delete this block or gate it behind something like
-// `import.meta.env.VITE_ENABLE_DEMO_LOGIN`.
-const DEMO_TEAM_KEYS = Object.keys(TEAM_LABELS) as TeamKey[];
+// The demo case admin signs in as the seeded admin account, so the API still
+// decides admin rights from the database. Turn the flag off again once real
+// Microsoft sign-in is live: until the API checks Entra tokens, anyone who
+// can reach the site could use these buttons.
+const DEMO_LOGIN_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_LOGIN === "true";
+const DEMO_TEAM_KEYS = (Object.keys(TEAM_LABELS) as TeamKey[]).filter((k) => k !== "Admin");
+const DEMO_CASE_ADMIN = { accountId: "demo-case-admin", name: "Amber Hashwani", email: "amber.hashwani@greenshield.ca" };
 
 function demoTeamProfile(teamKey: TeamKey): UserProfile {
   return {
@@ -47,6 +49,8 @@ function demoBusinessOwnerProfile(): UserProfile {
 export default function Login({ onSuccess }: Props) {
   const { instance, accounts } = useMsal();
   const [phase, setPhase] = useState<Phase>("checkingSso");
+  const phaseRef = useRef<Phase>(phase);
+  phaseRef.current = phase;
   const [pendingName, setPendingName] = useState("");
   const [pendingEmail, setPendingEmail] = useState("");
   const [pendingAccountId, setPendingAccountId] = useState("");
@@ -68,8 +72,11 @@ export default function Login({ onSuccess }: Props) {
       }
       try {
         const result = await instance.ssoSilent(loginRequest);
+        if (phaseRef.current === "demo") return;
         handleAccount(result.account.homeAccountId, result.account.name ?? result.account.username, result.account.username);
       } catch (err) {
+        // Someone who already chose a demo account stays on the demo picker.
+        if (phaseRef.current === "demo") return;
         if (err instanceof InteractionRequiredAuthError) {
           setPhase("needsInteractiveSignIn");
         } else {
@@ -94,19 +101,39 @@ export default function Login({ onSuccess }: Props) {
     // has an admin already added them to a team?
     try {
       const me = await fetchMe(email);
-      if (me.found && me.teamMemberships && me.teamMemberships.length > 0) {
+      // "Admin" is the case-admin inbox, not a review team someone works
+      // from day to day — a case admin still signs in to their real team
+      // (e.g. PVM) and reaches the inbox from there.
+      const reviewMemberships = (me.teamMemberships ?? []).filter((m) => m.teamName !== "Admin");
+      if (me.found && reviewMemberships.length > 0) {
         // Provisioned team member — skip the role picker entirely, go
         // straight to their team. (If they're on multiple teams, this uses
         // the first one — switching between several is future work, see
         // ROADMAP.md.)
-        const membership = me.teamMemberships[0];
+        const membership = reviewMemberships[0];
         const profile: UserProfile = {
           accountId,
           name: me.name ?? name,
           email: me.email ?? email,
           role: "team",
           team: { id: membership.teamId, name: membership.teamName, memberCount: 0 },
-          isAdmin: me.teamMemberships.some((m) => m.isAdmin),
+          isAdmin: (me.teamMemberships ?? []).some((m) => m.isAdmin),
+          isCaseAdmin: me.isCaseAdmin === true,
+        };
+        setAuthUser(profile);
+        onSuccess(profile, false);
+        return;
+      }
+      if (me.found && me.isCaseAdmin) {
+        // Case admin with no review team yet — still needs the team view to reach the inbox.
+        const profile: UserProfile = {
+          accountId,
+          name: me.name ?? name,
+          email: me.email ?? email,
+          role: "team",
+          team: { id: -1, name: "Admin", memberCount: 1 },
+          isAdmin: true,
+          isCaseAdmin: true,
         };
         setAuthUser(profile);
         onSuccess(profile, false);
@@ -171,6 +198,15 @@ export default function Login({ onSuccess }: Props) {
           {(phase === "checkingSso") && (
             <div style={{ background: "#fff", borderRadius: 12, boxShadow: "0 2px 12px rgba(0,0,0,0.08)", padding: "32px 24px", textAlign: "center", color: "#64748b", fontSize: 14 }}>
               Checking your Microsoft sign-in…
+              {DEMO_LOGIN_ENABLED && (
+                <button
+                  type="button"
+                  onClick={() => setPhase("demo")}
+                  style={{ display: "block", width: "100%", marginTop: 18, padding: "10px", borderRadius: 8, border: "1.5px dashed #cbd5e1", background: "#f8fafc", color: "#475569", fontWeight: 600, fontSize: 12.5, cursor: "pointer" }}
+                >
+                  Skip — continue with a demo account →
+                </button>
+              )}
             </div>
           )}
 
@@ -191,6 +227,7 @@ export default function Login({ onSuccess }: Props) {
                 >
                   {phase === "signingIn" ? "Redirecting…" : "Sign in with Microsoft"}
                 </button>
+                {DEMO_LOGIN_ENABLED && (
                 <button
                   type="button"
                   onClick={() => setPhase("demo")}
@@ -198,11 +235,12 @@ export default function Login({ onSuccess }: Props) {
                 >
                   SSO not set up yet? Continue with a demo account →
                 </button>
+                )}
               </div>
             </div>
           )}
 
-          {phase === "demo" && (
+          {DEMO_LOGIN_ENABLED && phase === "demo" && (
             <div style={{ background: "#fff", borderRadius: 12, boxShadow: "0 2px 12px rgba(0,0,0,0.08)", overflow: "hidden" }}>
               <div style={{ background: "#5f9ea0", color: "#fff", padding: "10px 20px", fontSize: 13, fontWeight: 600 }}>
                 🧪 Demo sign-in (no SSO)
@@ -224,6 +262,20 @@ export default function Login({ onSuccess }: Props) {
                   >
                     <div style={{ fontSize: 13, fontWeight: 700, color: "#0f4c3a" }}>Continue as Demo Business Owner</div>
                     <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>Submit a new case and track it on your dashboard.</div>
+                  </button>
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: 13, fontWeight: 700, color: "#334155", marginBottom: 8 }}>
+                    Case Admin
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleAccount(DEMO_CASE_ADMIN.accountId, DEMO_CASE_ADMIN.name, DEMO_CASE_ADMIN.email)}
+                    style={{ width: "100%", textAlign: "left", padding: "12px 14px", borderRadius: 8, cursor: "pointer", border: "1.5px solid #cbd5e1", background: "#fff" }}
+                  >
+                    <div style={{ fontSize: 13, fontWeight: 700, color: "#0f4c3a" }}>Continue as {DEMO_CASE_ADMIN.name} (case admin)</div>
+                    <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>Admin inbox, review-path editor and the PVM team view.</div>
                   </button>
                 </div>
 
