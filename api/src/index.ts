@@ -45,4 +45,5 @@ await migrateOnStart();
 app.listen(port, () => {
   startReminderScheduler();
   console.log(`Procurement Intake API listening on http://localhost:${port}`);
+  startNotificationWorker(prisma, notificationConfig);
 });
