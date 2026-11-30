@@ -4,6 +4,7 @@ import cors from "cors";
 import { casesRouter } from "./routes/cases.js";
 import { usersRouter } from "./routes/users.js";
 import { runAssessmentReminders, startReminderScheduler } from "./jobs/assessmentReminders.js";
+import { runTeamReminders, startTeamReminderScheduler } from "./jobs/teamReminders.js";
 import { migrateOnStart } from "./jobs/migrateOnStart.js";
 import { allowedOrigins, entraAuth } from "./auth/entraAuth.js";
 
@@ -39,6 +40,17 @@ app.post("/api/jobs/assessment-reminders", async (req, res) => {
   }
 });
 
+app.post("/api/jobs/team-reminders", async (req, res) => {
+  const secret = process.env.JOB_SECRET;
+  if (!secret || req.get("x-job-secret") !== secret) return res.status(404).json({ error: "Not found" });
+  try {
+    res.json(await runTeamReminders());
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Team reminder run failed" });
+  }
+});
+
 // Everything below needs a valid Microsoft sign-in token (see auth/entraAuth.ts).
 app.use("/api", entraAuth());
 app.use("/api/cases", casesRouter);
@@ -49,6 +61,6 @@ const port = process.env.PORT ? Number(process.env.PORT) : 4000;
 await migrateOnStart();
 app.listen(port, () => {
   startReminderScheduler();
+  startTeamReminderScheduler();
   console.log(`Procurement Intake API listening on http://localhost:${port}`);
-  startNotificationWorker(prisma, notificationConfig);
 });

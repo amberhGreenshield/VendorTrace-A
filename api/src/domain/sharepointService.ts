@@ -24,6 +24,11 @@ import {
 const CASES_FOLDER_PATH = process.env.SHAREPOINT_ROOT_FOLDER ?? "Risk Assessments/VendorTrace";
 const TEMPLATES_FOLDER_PATH = `${CASES_FOLDER_PATH}/_Templates`;
 
+/** Business Owner's access to their case folder: "write" (edit, default) or "read". */
+export function businessOwnerAccessRole(env = process.env): "read" | "write" {
+  return env.SHAREPOINT_BO_ACCESS?.trim().toLowerCase() === "read" ? "read" : "write";
+}
+
 const ASSESSMENT_TEMPLATES: Record<AssessmentKey, { label: string; fileName?: string; localTemplate?: string; note?: string }> = {
   PIA: { label: "Privacy Impact Assessment (PIA)", fileName: "PIA_Template.docx", localTemplate: "/templates/PIA_Template.docx" },
   DataAIImpactAssessment: {
@@ -64,10 +69,11 @@ export async function createCaseFolder(
   const folder = await createFolder(CASES_FOLDER_PATH, folderName);
 
   if (businessOwnerEmail) {
-    // BOs should only be able to read their own case folder. Review teams
-    // retain their existing site-level edit permissions. Do not silently
-    // create a case the BO cannot access.
-    await shareItemWithUser(folder.id, businessOwnerEmail, "read");
+    // The BO gets access to their own case folder only — edit by default so
+    // they can fill in their PIA/DIA there (SHAREPOINT_BO_ACCESS=read makes
+    // it view-only). Review teams use their existing site permissions. Do not
+    // silently create a case the BO cannot access.
+    await shareItemWithUser(folder.id, businessOwnerEmail, businessOwnerAccessRole());
   }
 
   if (!workbookBuffer) {

@@ -10,43 +10,87 @@
 // if something misbehaves; the error bodies Graph returns are usually
 // specific enough to point at the fix.
 
-interface GraphConfig {
-  tenantId: string;
-  clientId: string;
-  clientSecret: string;
-  hostname: string; // e.g. "gsccloud.sharepoint.com"
-  sitePath: string; // e.g. "/sites/PVMActivities"
+/**
+ * How the API signs in to Microsoft Graph (app-only, no user involved):
+ *   - Managed identity (recommended — no secret): GRAPH_USE_MANAGED_IDENTITY=true.
+ *     App Service supplies IDENTITY_ENDPOINT / IDENTITY_HEADER automatically
+ *     once its system-assigned identity is turned on.
+ *   - Client secret: GRAPH_TENANT_ID + GRAPH_CLIENT_ID + GRAPH_CLIENT_SECRET
+ *     (keep the secret in Key Vault, referenced from App Service settings).
+ * Used for SharePoint (Sites.Selected) and, when enabled, email (Mail.Send).
+ */
+interface GraphCredentials {
+  useManagedIdentity: boolean;
+  tenantId?: string;
+  clientId?: string;
+  clientSecret?: string;
 }
 
-export function loadGraphConfig(): GraphConfig | null {
-  const tenantId = process.env.GRAPH_TENANT_ID;
-  const clientId = process.env.GRAPH_CLIENT_ID;
-  const clientSecret = process.env.GRAPH_CLIENT_SECRET;
-  const hostname = process.env.SHAREPOINT_HOSTNAME;
-  const sitePath = process.env.SHAREPOINT_SITE_PATH;
-  if (!tenantId || !clientId || !clientSecret || !hostname || !sitePath) return null;
-  return { tenantId, clientId, clientSecret, hostname, sitePath };
+interface GraphConfig extends GraphCredentials {
+  hostname: string; // e.g. "gsccloud.sharepoint.com"
+  sitePath: string; // e.g. "/sites/TPRM"
+}
+
+/** Graph sign-in settings, or null when none are configured. */
+export function loadGraphCredentials(env = process.env): GraphCredentials | null {
+  if (env.GRAPH_USE_MANAGED_IDENTITY?.trim().toLowerCase() === "true") {
+    return { useManagedIdentity: true, tenantId: env.GRAPH_TENANT_ID };
+  }
+  const { GRAPH_TENANT_ID: tenantId, GRAPH_CLIENT_ID: clientId, GRAPH_CLIENT_SECRET: clientSecret } = env;
+  if (!tenantId || !clientId || !clientSecret) return null;
+  return { useManagedIdentity: false, tenantId, clientId, clientSecret };
+}
+
+/** SharePoint settings; null = "SharePoint pending" mode (cases still work, no folders). */
+export function loadGraphConfig(env = process.env): GraphConfig | null {
+  const creds = loadGraphCredentials(env);
+  const hostname = env.SHAREPOINT_HOSTNAME;
+  const sitePath = env.SHAREPOINT_SITE_PATH;
+  if (!creds || !hostname || !sitePath) return null;
+  return { ...creds, hostname, sitePath };
 }
 
 let cachedToken: { value: string; expiresAt: number } | null = null;
 
-async function getAccessToken(config: GraphConfig): Promise<string> {
-  if (cachedToken && cachedToken.expiresAt > Date.now() + 30_000) return cachedToken.value;
+async function fetchManagedIdentityToken(): Promise<{ value: string; expiresAt: number }> {
+  const endpoint = process.env.IDENTITY_ENDPOINT;
+  const header = process.env.IDENTITY_HEADER;
+  if (!endpoint || !header) {
+    throw new Error("GRAPH_USE_MANAGED_IDENTITY is on, but this App Service has no managed identity (IDENTITY_ENDPOINT/IDENTITY_HEADER missing). Turn on its system-assigned identity.");
+  }
+  const url = `${endpoint}?resource=${encodeURIComponent("https://graph.microsoft.com")}&api-version=2019-08-01`;
+  const res = await fetch(url, { headers: { "X-IDENTITY-HEADER": header } });
+  if (!res.ok) throw new Error(`Managed identity token request failed: ${res.status} ${await res.text()}`);
+  const data = (await res.json()) as { access_token: string; expires_on: string | number };
+  return { value: data.access_token, expiresAt: Number(data.expires_on) * 1000 };
+}
 
-  const res = await fetch(`https://login.microsoftonline.com/${config.tenantId}/oauth2/v2.0/token`, {
+async function fetchClientSecretToken(creds: GraphCredentials): Promise<{ value: string; expiresAt: number }> {
+  const res = await fetch(`https://login.microsoftonline.com/${creds.tenantId}/oauth2/v2.0/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
-      client_id: config.clientId,
-      client_secret: config.clientSecret,
+      client_id: creds.clientId!,
+      client_secret: creds.clientSecret!,
       scope: "https://graph.microsoft.com/.default",
       grant_type: "client_credentials",
     }),
   });
   if (!res.ok) throw new Error(`Failed to get Graph access token: ${res.status} ${await res.text()}`);
   const data = (await res.json()) as { access_token: string; expires_in: number };
-  cachedToken = { value: data.access_token, expiresAt: Date.now() + data.expires_in * 1000 };
+  return { value: data.access_token, expiresAt: Date.now() + data.expires_in * 1000 };
+}
+
+/** An app-only Microsoft Graph token (cached until shortly before it expires). */
+export async function getGraphToken(creds: GraphCredentials | null = loadGraphCredentials()): Promise<string> {
+  if (!creds) throw new Error("Microsoft Graph sign-in isn't configured");
+  if (cachedToken && cachedToken.expiresAt > Date.now() + 60_000) return cachedToken.value;
+  cachedToken = creds.useManagedIdentity ? await fetchManagedIdentityToken() : await fetchClientSecretToken(creds);
   return cachedToken.value;
+}
+
+async function getAccessToken(config: GraphConfig): Promise<string> {
+  return getGraphToken(config);
 }
 
 async function graphFetch(config: GraphConfig, path: string, init: RequestInit = {}): Promise<Response> {
