@@ -1,12 +1,76 @@
 import { AssessmentKey, Case, TeamKey, TEAM_LABELS } from "./schema.js";
 import { activateReadySeqOrders, isCaseFullyComplete } from "./hierarchy.js";
 
+/**
+ * Whether an assessment counts as done for display and reminders: the
+ * business owner marked it complete, or the team that owns it has already
+ * finished its review (so the BO is never chased for something signed off).
+ */
+export function isAssessmentComplete(a: { boCompletedAt?: string | Date | null; status: string }): boolean {
+  return !!a.boCompletedAt || a.status === "completed";
+}
+
 /** Which team(s) are responsible for each assessment, used to decide when it flips to "completed". */
-const ASSESSMENT_OWNER_TEAMS: Record<AssessmentKey, TeamKey[]> = {
+export const ASSESSMENT_OWNER_TEAMS: Record<AssessmentKey, TeamKey[]> = {
   PIA: ["Privacy"],
   DataAIImpactAssessment: ["Data", "AI"],
-  UpguardAssessment: ["SecurityGovernance"],   // ← add this line
+  UpguardAssessment: ["SecurityGovernance"],
 };
+
+/**
+ * When an admin adds or removes a team from the hierarchy, the assessment
+ * that team owns follows it: adding Privacy means a PIA is now required,
+ * adding Data or AI means a Data & AI Impact Assessment is required, and so
+ * on. Removing the last owning team makes the assessment not required again.
+ *
+ * Only the assessments whose owner teams actually changed are returned, so
+ * an admin edit that doesn't touch Privacy never alters whether a PIA is
+ * required (the rules engine's original decision stands).
+ */
+export function assessmentChangesForHierarchyEdit(
+  stagesAfter: Pick<Case["stages"][number], "team" | "status">[],
+  addedTeams: TeamKey[],
+  removedTeams: TeamKey[]
+): { key: AssessmentKey; applicable: boolean }[] {
+  const changes: { key: AssessmentKey; applicable: boolean }[] = [];
+  for (const [key, owners] of Object.entries(ASSESSMENT_OWNER_TEAMS) as [AssessmentKey, TeamKey[]][]) {
+    const touched = owners.some((t) => addedTeams.includes(t) || removedTeams.includes(t));
+    if (!touched) continue;
+    const stillInHierarchy = stagesAfter.some((s) => owners.includes(s.team) && s.status !== "skipped");
+    changes.push({ key, applicable: stillInHierarchy });
+  }
+  return changes;
+}
+
+/**
+ * What each required assessment's status should be, given where its owner
+ * teams' stages are: completed once every (non-skipped) owner stage is done,
+ * in progress while any owner stage is with its team, pending otherwise —
+ * including going BACK to pending if an admin adds another pass by the owner
+ * team after the assessment was completed.
+ *
+ * Returns only the assessments whose status should change.
+ */
+export function assessmentStatusChanges(
+  stages: Pick<Case["stages"][number], "team" | "status">[],
+  assessments: { key: string; applicable: boolean; status: string }[]
+): { key: AssessmentKey; status: "pending" | "inProgress" | "completed" }[] {
+  const changes: { key: AssessmentKey; status: "pending" | "inProgress" | "completed" }[] = [];
+  for (const a of assessments) {
+    if (!a.applicable) continue;
+    const owners = ASSESSMENT_OWNER_TEAMS[a.key as AssessmentKey];
+    if (!owners) continue;
+    const ownerStages = stages.filter((s) => owners.includes(s.team) && s.status !== "skipped");
+    if (ownerStages.length === 0) continue;
+    const next = ownerStages.every((s) => s.status === "completed")
+      ? "completed"
+      : ownerStages.some((s) => s.status === "active" || s.status === "inProgress")
+        ? "inProgress"
+        : "pending";
+    if (next !== a.status) changes.push({ key: a.key as AssessmentKey, status: next });
+  }
+  return changes;
+}
 
 function refreshAssessmentStatuses(caseRecord: Case): void {
   for (const assessment of caseRecord.assessments) {

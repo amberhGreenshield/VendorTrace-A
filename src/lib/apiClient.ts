@@ -19,6 +19,11 @@ export interface ApiCaseAssessment {
   status: "pending" | "inProgress" | "completed";
   fileUrl: string | null;
   applicable: boolean;
+  requiredByAdmin?: boolean;
+  requiredSince?: string | null;
+  boCompletedAt?: string | null;
+  boCompletedBy?: string | null;
+  note?: string | null;
 }
 
 export interface ApiCase {
@@ -27,6 +32,7 @@ export interface ApiCase {
   vendorName: string;
   description: string;
   businessOwner: string;
+  businessOwnerEmail?: string | null;
   businessSponsor: string;
   supplier: string;
   arrangementType: string;
@@ -37,29 +43,38 @@ export interface ApiCase {
   sharepointFolderUrl: string | null;
   tprmFileUrl: string | null;
   overallStatus: "new" | "inProgress" | "completed";
+  hierarchyEditedAt?: string | null;
+  hierarchyEditedBy?: string | null;
   createdAt: string;
+  updatedAt?: string;
   stages: ApiCaseStage[];
   assessments: ApiCaseAssessment[];
 }
 
-class ApiError extends Error {}
+export class ApiError extends Error {
+  constructor(message: string, public status?: number, public code?: string) {
+    super(message);
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, init);
   } catch {
-    throw new ApiError(`Couldn't reach the API at ${API_BASE}. Is it running?`);
+    throw new ApiError("VendorTrace can't reach its server right now. Check your connection and try again in a minute.");
   }
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       if (body?.error) message = body.error;
+      if (body?.code) code = body.code;
     } catch {
       // response wasn't JSON — keep the generic message
     }
-    throw new ApiError(message);
+    throw new ApiError(message, res.status, code);
   }
   return (await res.json()) as T;
 }
@@ -84,12 +99,54 @@ export function completeStage(caseId: string, stageKey: string, completedBy: str
   });
 }
 
+// ─── Admin hierarchy editing ────────────────────────────────────────────────
+
+/** One not-yet-started stage as the admin wants it. Omit `stageKey` for a brand-new stage. */
+export interface HierarchyEditStage {
+  stageKey?: string;
+  team: TeamKey;
+  label?: string;
+  seqOrder: number;
+}
+
+/** PUT /api/cases/:id/hierarchy — see the route's doc comment in api/src/routes/cases.ts for the rules. */
+export function saveHierarchy(
+  caseId: string,
+  actingAdminEmail: string,
+  stages: HierarchyEditStage[],
+  expectedUpdatedAt?: string
+): Promise<ApiCase> {
+  return request<ApiCase>(`/api/cases/${caseId}/hierarchy`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actingAdminEmail, stages, expectedUpdatedAt }),
+  });
+}
+
+// ─── Business owner assessment completion ──────────────────────────────────
+
+/** Business owner marks a PIA / DIA / UpGuard complete on their side ("complete"), or undoes it ("reopen"). */
+export function updateAssessment(
+  caseId: string,
+  key: string,
+  action: "complete" | "reopen",
+  acting: { email: string; name: string }
+): Promise<ApiCase> {
+  return request<ApiCase>(`/api/cases/${caseId}/assessments/${encodeURIComponent(key)}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ actingEmail: acting.email, actingName: acting.name }),
+  });
+}
+
 // ─── User / team provisioning ───────────────────────────────────────────────
 
 export interface MeResponse {
   found: boolean;
   name?: string;
   email?: string;
+  role?: string;
+  isCaseAdmin?: boolean;
   teamMemberships?: { teamId: number; teamName: string; isAdmin: boolean }[];
 }
 
@@ -113,7 +170,7 @@ export function addTeamMember(params: {
   email: string;
   teamName: string;
   isAdmin?: boolean;
-}): Promise<{ userId: number; name: string; email: string; teamName: string; isAdmin: boolean }> {
+}): Promise<{ userId: number; name: string; email: string; teamName: string; isAdmin: boolean; alreadyMember?: boolean }> {
   return request("/api/team-members", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -148,12 +205,14 @@ export function mapApiCaseToCase(a: ApiCase): Case {
     vendorName: a.vendorName,
     description: a.description,
     businessOwner: a.businessOwner,
+    businessOwnerEmail: a.businessOwnerEmail ?? undefined,
     businessSponsor: a.businessSponsor,
     supplier: a.supplier,
     arrangementType: a.arrangementType,
     businessLines: a.businessLines,
     riskTier: (a.riskTier ?? undefined) as Case["riskTier"],
-    criticality: a.criticality ?? undefined,
+    // Older cases may have stored the blank template's hint text as the value.
+    criticality: a.criticality && !/^\(?\s*(e\.g\.|example)\b/i.test(a.criticality) ? a.criticality : undefined,
     createdAt: a.createdAt,
     facts: a.facts as Case["facts"],
     stages: a.stages.map((s) => ({
@@ -172,12 +231,20 @@ export function mapApiCaseToCase(a: ApiCase): Case {
       status: asm.status,
       fileUrl: asm.fileUrl ?? undefined,
       applicable: asm.applicable,
+      requiredByAdmin: asm.requiredByAdmin ?? false,
+      requiredSince: asm.requiredSince ?? undefined,
+      boCompletedAt: asm.boCompletedAt ?? undefined,
+      boCompletedBy: asm.boCompletedBy ?? undefined,
+      note: asm.note ?? undefined,
     })),
     // The API doesn't store a separate "completed forms" table — the TPRM
     // intake form is just the case's own tprmFileUrl, shown the same way.
     completedForms: a.tprmFileUrl ? [{ id: "tprm-intake", label: "TPRM Intake Form", fileUrl: a.tprmFileUrl }] : [],
     sharepointFolderUrl: a.sharepointFolderUrl ?? undefined,
     tprmFileUrl: a.tprmFileUrl ?? undefined,
+    updatedAt: a.updatedAt,
+    hierarchyEditedAt: a.hierarchyEditedAt ?? undefined,
+    hierarchyEditedBy: a.hierarchyEditedBy ?? undefined,
     overallStatus: a.overallStatus,
   };
 }

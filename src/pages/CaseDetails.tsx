@@ -2,9 +2,11 @@ import { useState } from "react";
 import Header from "../components/Header";
 import DescriptionCard from "../components/DescriptionCard";
 import AssessmentSection from "../components/AssessmentSection";
-import StageProgressTracker from "../components/StageProgressTracker";
+import CaseHierarchyBanner from "../components/CaseHierarchyBanner";
+import RequiredAssessmentNotice from "../components/RequiredAssessmentNotice";
 import ConfirmCompleteModal from "../components/ConfirmCompleteModal";
 import { TeamViewCase } from "../lib/viewAdapters";
+import HelpButton from "../components/HelpButton";
 
 interface CaseDetailsProps {
   viewCase: TeamViewCase;
@@ -20,10 +22,28 @@ export default function CaseDetails({ viewCase: c, teamName, onBack, onStart, on
   return (
     <div style={{ fontFamily: "'Inter', 'Segoe UI', sans-serif", minHeight: "100vh", background: "#f1f5f9" }}>
       <Header onBack={onBack} title={"Case: " + c.caseNumber} subtitle={"Vendor: " + c.vendorName} />
-      <div style={{ padding: "20px 32px 0" }}>
-        <div style={{ fontSize: 11, color: "#94a3b8", fontWeight: 600, marginBottom: 6 }}>REVIEW HIERARCHY</div>
-        <StageProgressTracker stages={c.raw.stages} />
-      </div>
+      <CaseHierarchyBanner case_={c.raw} />
+      {c.stage === "completed" && (
+        <div style={{ margin: "10px 32px 0", background: "#ecfdf5", border: "1px solid #a7f3d0", borderRadius: 8, padding: "6px 12px", fontSize: 12, color: "#065f46" }}>
+          ✅ <strong>{teamName} review complete.</strong>{" "}
+          {c.raw.overallStatus === "completed" ? "This case has been fully signed off." : <>It has moved on and is now with {c.currentlyWith}.</>}
+        </div>
+      )}
+      {(c.stage === "other" || c.stage === "upcoming") && (
+        <div
+          style={{
+            margin: "10px 32px 0", background: c.stage === "other" ? "#f8fafc" : "#fffbeb",
+            border: `1px solid ${c.stage === "other" ? "#e2e8f0" : "#fde68a"}`, borderRadius: 8, padding: "6px 12px",
+            fontSize: 12, color: c.stage === "other" ? "#475569" : "#92400e",
+          }}
+        >
+          {c.stage === "other" ? (
+            <>👁️ <strong>View only.</strong> Your team isn't part of this case's review — it's shown for visibility. It's currently with {c.currentlyWith}.</>
+          ) : (
+            <>⏳ <strong>Coming to {teamName}.</strong> Your team is later in this case's hierarchy; it's currently with {c.currentlyWith}. You can start once it reaches you.</>
+          )}
+        </div>
+      )}
       <div style={{ display: "flex", gap: 24, padding: "20px 32px 0", flexWrap: "wrap" }}>
         {[
           { label: "Business Owner", value: c.businessOwner },
@@ -31,6 +51,7 @@ export default function CaseDetails({ viewCase: c, teamName, onBack, onStart, on
           { label: "Supplier", value: c.supplier },
           { label: "Risk Tier", value: c.riskTier },
           { label: "Onboarding Duration", value: c.onboardingDuration },
+          { label: "Currently With", value: c.currentlyWith },
           { label: "Next Review", value: c.nextReview },
         ].map(({ label, value }) =>
           value ? (
@@ -56,6 +77,8 @@ export default function CaseDetails({ viewCase: c, teamName, onBack, onStart, on
           and document links are not available yet.
         </div>
       )}
+
+      <RequiredAssessmentNotice case_={c.raw} audience="team" />
 
       {/* UpGuard Security Assessment notice — only shown when Security Governance is triggered */}
       {c.requiresUpGuard && (
@@ -117,9 +140,7 @@ export default function CaseDetails({ viewCase: c, teamName, onBack, onStart, on
           onCancel={() => setConfirming(false)}
         />
       )}
-      <div style={{ position: "fixed", bottom: 24, right: 24 }}>
-        <button style={{ width: 52, height: 52, borderRadius: "50%", border: "2.5px solid #0f4c3a", background: "#fff", color: "#0f4c3a", fontSize: 22, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>?</button>
-      </div>
+      <HelpButton audience="team" />
     </div>
   );
 }
