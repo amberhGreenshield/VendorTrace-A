@@ -18,6 +18,7 @@ import { resolveAccess } from "../auth/access.js";
 import type { Request } from "express";
 import { assessmentLabel, assessmentNote, createCaseFolder, ensureAssessmentDocument } from "../domain/sharepointService.js";
 import { notifyAssessmentCompleted, notifyAssessmentReopened, notifyCaseReadyForTeam } from "../domain/notificationService.js";
+import { teamRecipients } from "../domain/teamRecipients.js";
 import { AssessmentKey, CaseStage, TEAM_LABELS, TeamKey } from "../domain/schema.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
@@ -34,12 +35,8 @@ async function notifyTeams(teamKeys: TeamKey[], caseNumber: string, vendorName: 
   await Promise.all(
     Array.from(new Set(teamKeys)).map(async (teamKey) => {
       try {
-        const team = await prisma.team.findUnique({
-          where: { name: TEAM_LABELS[teamKey] },
-          include: { members: { include: { user: true } } },
-        });
-        const emails = team?.members.map((m: any) => m.user.email) ?? [];
-        await notifyCaseReadyForTeam({ teamName: TEAM_LABELS[teamKey], teamMemberEmails: emails, caseNumber, vendorName });
+        const recipients = await teamRecipients(teamKey);
+        await notifyCaseReadyForTeam({ teamName: TEAM_LABELS[teamKey], recipients, caseNumber, vendorName });
       } catch (err) {
         console.error(`Failed to send notification for team ${teamKey}:`, err);
       }
@@ -194,7 +191,8 @@ casesRouter.post("/:id/stages/:stageKey/start", async (req, res) => {
   }
   if (stage.status !== "active") return res.status(409).json({ error: `Stage is "${stage.status}", not active` });
 
-  await prisma.caseStage.update({ where: { id: stage.id }, data: { status: "inProgress" } });
+  // startedAt starts the 7-day "not completed" reminder clock (jobs/teamReminders.ts).
+  await prisma.caseStage.update({ where: { id: stage.id }, data: { status: "inProgress", startedAt: new Date(), lastReminderAt: null } });
   await syncAssessmentStatuses(req.params.id);
   const updated = await prisma.case.update({
     where: { id: req.params.id },
@@ -488,13 +486,6 @@ function ownerTeamsToNotify(key: AssessmentKey, stages: { team: string; status: 
   return involved.length ? involved : owners;
 }
 
-async function teamEmails(teamKey: TeamKey): Promise<string[]> {
-  const team = await prisma.team.findUnique({
-    where: { name: TEAM_LABELS[teamKey] },
-    include: { members: { include: { user: true } } },
-  });
-  return team?.members.map((m: any) => m.user.email) ?? [];
-}
 
 /**
  * POST /api/cases/:id/assessments/:key/complete   { actingEmail, actingName }
@@ -540,8 +531,8 @@ casesRouter.post("/:id/assessments/:key/:action(complete|reopen)", async (req, r
   if (alreadyThere) return; // nothing changed — don't re-email anyone
   for (const teamKey of ownerTeamsToNotify(key, c.stages)) {
     try {
-      const emails = await teamEmails(teamKey);
-      const common = { teamName: TEAM_LABELS[teamKey], teamMemberEmails: emails, caseNumber: c.caseNumber, vendorName: c.vendorName, assessmentLabel: a.label };
+      const recipients = await teamRecipients(teamKey);
+      const common = { teamName: TEAM_LABELS[teamKey], recipients, caseNumber: c.caseNumber, vendorName: c.vendorName, assessmentLabel: a.label };
       if (action === "complete") await notifyAssessmentCompleted({ ...common, completedBy: by });
       else await notifyAssessmentReopened({ ...common, reopenedBy: by });
     } catch (err) {

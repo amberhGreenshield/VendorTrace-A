@@ -107,8 +107,13 @@ model CaseStage {
   seqOrder    Int
   status      StageStatus @default(pending)
   activatedAt DateTime?
+  /// When the team clicked Start — the 7-day "not completed" reminder clock.
+  startedAt   DateTime?
   completedAt DateTime?
   completedBy String?
+  /// Team reminders (jobs/teamReminders.ts).
+  lastReminderAt DateTime?
+  reminderCount  Int       @default(0)
 
   @@unique([caseId, stageKey])
 }

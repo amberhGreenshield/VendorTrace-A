@@ -219,3 +219,28 @@ access and the database copy (`User.role`, `TeamMember`) is updated to
 match on each sign-in (used for team notifications). Until then the
 database decides. People with several roles switch with **View as** in the
 header.
+
+## Email notifications and reminders
+
+`src/domain/notificationService.ts` — every email goes to one person, by name.
+`NOTIFICATION_MODE` decides what happens: `log` (default, nothing sent),
+`test` (everything to `NOTIFICATION_TEST_EMAIL`), `live`. Sending uses
+Microsoft Graph `sendMail` from `NOTIFICATION_SENDER` (a shared mailbox) with
+the same app identity as SharePoint, which needs `Mail.Send` limited to that
+mailbox.
+
+| Email | To | When |
+|---|---|---|
+| New case ready | Each member of the team | A team's step becomes active |
+| Assessment marked complete / reopened | Each member of the owning team | Business Owner marks it |
+| Business Owner reminder (`jobs/assessmentReminders.ts`) | The case's Business Owner | Required PIA/DIA/UpGuard not marked complete 7 days after assignment, then every 7 days |
+| Team reminder (`jobs/teamReminders.ts`) | Each member of the team | Step not started 7 days after arriving, or not completed 7 days after Start; then every 7 days |
+
+Team members come from the database (`TeamMember`), which Saviynt roles fill
+in at each sign-in — people who haven't signed in yet get no team emails.
+
+## Tests
+
+`npm test` runs `tests/*.test.ts` (token checks, reminder timing, email
+sending with Graph mocked, Graph settings). The API deploy workflow runs it
+before deploying.
