@@ -74,6 +74,7 @@ async function nextCaseNumber(): Promise<string> {
   return `#${(isNaN(num) ? 3000 : num) + 1}`;
 }
 
+// GET /api/cases — all cases (optionally filter by team or businessOwner)
 casesRouter.get("/", async (req, res) => {
   const { team, businessOwner } = req.query;
   const cases = await prisma.case.findMany({
@@ -81,12 +82,15 @@ casesRouter.get("/", async (req, res) => {
     include: { stages: true, assessments: true },
     orderBy: { createdAt: "desc" },
   });
+
   const filtered = team
-    ? cases.filter((c) => c.stages.some((s) => s.team === team))
+    ? cases.filter((c: (typeof cases)[number]) => c.stages.some((s: (typeof cases)[number]["stages"][number]) => s.team === team))
     : cases;
+
   res.json(filtered);
 });
 
+// GET /api/cases/:id
 casesRouter.get("/:id", async (req, res) => {
   const c = await prisma.case.findUnique({
     where: { id: req.params.id },
@@ -96,7 +100,12 @@ casesRouter.get("/:id", async (req, res) => {
   res.json(c);
 });
 
-/** Server re-parses the workbook and runs authoritative routing rules. */
+/**
+ * POST /api/cases — create a case from an uploaded TPRM workbook.
+ * This is the AUTHORITATIVE creation path: even though the frontend runs
+ * its own copy of the parser/rules for instant preview, we re-run
+ * everything here so a tampered client request can't create a bogus case.
+ */
 casesRouter.post("/", upload.single("tprmFile"), async (req, res) => {
   const file = req.file;
   // Signed in → the person submitting is the Business Owner.
@@ -113,8 +122,9 @@ casesRouter.post("/", upload.single("tprmFile"), async (req, res) => {
       facts.legalName,
       Array.from(evaluation.requiredAssessments) as AssessmentKey[],
       businessOwnerEmail,
-      file.buffer,
+      file.buffer
     );
+
     const firstActive = stages.find((s) => s.status === "active");
     const caseNumber = await nextCaseNumber();
 
@@ -156,15 +166,10 @@ casesRouter.post("/", upload.single("tprmFile"), async (req, res) => {
             requiredSince: a.applicable ? new Date() : null,
           })),
         },
-        include: { stages: true, assessments: true },
-      });
-      await enqueueNotifications(
-        tx, record, record.stages.filter((s) => s.status === "active"),
-        evaluation.requiredAssessments.has("UpguardAssessment"), config,
-      );
-      return record;
+      },
+      include: { stages: true, assessments: true },
     });
-    // Durable jobs are already committed; email provider outages cannot break this response.
+
     res.status(201).json(created);
 
     // Notify whichever team(s) the case opens with (the admin inbox — fire-and-forget).
@@ -172,11 +177,12 @@ casesRouter.post("/", upload.single("tprmFile"), async (req, res) => {
     await notifyTeams(activeTeams, created.caseNumber, created.vendorName);
   } catch (err) {
     if (err instanceof TprmParseError) return res.status(422).json({ error: err.message });
-    console.error("Failed to create case:", err instanceof Error ? err.name : "Unknown error");
+    console.error(err);
     res.status(500).json({ error: "Failed to create case" });
   }
 });
 
+// POST /api/cases/:id/stages/:stageKey/start
 casesRouter.post("/:id/stages/:stageKey/start", async (req, res) => {
   const stage = await prisma.caseStage.findFirst({
     where: { caseId: req.params.id, stageKey: req.params.stageKey },
@@ -197,6 +203,7 @@ casesRouter.post("/:id/stages/:stageKey/start", async (req, res) => {
   res.json(updated);
 });
 
+// POST /api/cases/:id/stages/:stageKey/complete  { completedBy: string }
 casesRouter.post("/:id/stages/:stageKey/complete", async (req, res) => {
   const completedBy = req.auth?.name ?? (req.body as { completedBy?: string }).completedBy;
   if (!completedBy) return res.status(400).json({ error: "completedBy is required" });
